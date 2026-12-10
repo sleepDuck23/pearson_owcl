@@ -223,3 +223,6 @@ cwru/recordings/
 putemg/recordings/
 core50/recordings/
 tau/recordings/
+
+# macOS
+.DS_Store
