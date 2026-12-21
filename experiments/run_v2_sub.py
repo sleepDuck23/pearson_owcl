@@ -14,8 +14,8 @@ Compare a finished run only:    python -m experiments.run_v2_sub --out-root DIR 
 Batch calibration instead:      add --calib-mode batch
 
 Default results: results/v2_sub_dev/<experiment>/ and results/v2_sub_heldout/<tier>/ (the
-stored record, produced with batch calibration; the online calibration reproduces it, see
-results/v2_sub_online_check/). --compare checks a run against that stored record: stream
+stored record, produced with batch calibration; the online calibration reproduces it to
+~1e-13 in the thresholds). --compare checks a run against that stored record: stream
 hashes, alarm times and kernels, regime assignments, pair flags and metrics must be identical,
 thresholds equal up to 1e-9 relative.
 """
