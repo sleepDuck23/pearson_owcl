@@ -110,7 +110,7 @@ class TestScoring(unittest.TestCase):
         self.assertFalse(np.array_equal(s1, make_model(seed=8).draw_subsets(2, 0)))
 
 
-class TestOneKernel(unittest.TestCase):
+class TestSingleKernel(unittest.TestCase):
     def test_only_one_kernel_per_regime(self):
         """Every kernel evaluation (detection, calibration, recognition, cap) uses a regime's gamma."""
         for factor in (1.0, 2.0):
