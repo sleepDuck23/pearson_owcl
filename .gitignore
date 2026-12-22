@@ -226,3 +226,9 @@ tau/recordings/
 
 # macOS
 .DS_Store
+
+# Experiment outputs, logs and temporary files (results are kept locally, not in git)
+results/
+*.out
+*.tmp
+tmp/
