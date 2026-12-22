@@ -1,45 +1,41 @@
-"""Adaptive Pearson with subsampling calibration ("v2-SUB"), self-contained.
+"""Adaptive Pearson: open-world change detection with per-regime thresholds.
 
-Open-world change detection with per-regime thresholds calibrated from each regime's own
-data. It imports only the Pearson helpers of ``model.owcl_pearson`` (score, bandwidth,
-Gram inverse); nothing else.
+Every regime learns its own thresholds from its own data, so there are no global detection
+or recognition thresholds to tune. The score is the Pearson score of ``model.owcl_pearson``.
 
-Per regime x the model stores a fixed representative R_x (n observations), its bandwidth
-gamma_x (median heuristic, factor 1), G_x = (K_R + n lambda I)^-1, and one extra detection
-kernel per extra factor (default: factor 8) on the same R_x. These are never replaced.
+Per regime x the model stores a fixed representative R_x (n observations), one RBF bandwidth
+gamma_x = bandwidth_factor / (2 s_x), with s_x the median squared pairwise distance in R_x
+(floor 1e-5), and G_x = (K_R + n lambda I)^-1. This single kernel is used for detection,
+calibration, recognition and the cap; nothing is replaced after creation.
 
 Detection (time-uniform schedule):
-* Score the last m observations against R_cur with every detection kernel f.
-* eta_x,f(t) = s_f + (log(1/alpha_t,f) - 1) sd_f, alpha_t,f = (alpha_ep / #kernels) t* /
-  ((t + t*)(t + t* + 1)), t = detection steps since the last resume (restarts at 1).
-* An alarm after k_conf consecutive exceedances of one kernel.
+* Score the last m observations against R_cur.
+* eta_x(t) = mean_x + (log(1/alpha_t) - 1) sd_x, with
+  alpha_t = alpha_ep t* / ((t + t*)(t + t* + 1)), t = detection steps since the last resume.
+* An alarm after k_conf consecutive exceedances.
 
 Decision after an alarm: B = the next n observations. A = {j : D(B; R_j) <= nu_j}; recall
 argmin_{j in A} D(B; R_j), otherwise a new regime with R = B. B is never used to calibrate.
 
 Learning region: the L points after B (new regime: detection paused; recalled regime with
-untested pairs: detection keeps running, Fix C). At its end, from S random m-subsets of the
-region (seeded by (run seed, regime, visit); the same subsets serve every reference):
-1. own scores per kernel f against R_x: sample mean s_f and sample std sd_f (ddof = 1);
-2. nu_x = s (s_1 + k_nu sd_1), phi_x = s (s_1 + k_phi sd_1), s = 2m / (n + m),
+untested pairs: detection keeps running). From S random m-subsets of the region (seeded by
+(run seed, regime, visit); the same subsets serve every reference):
+1. own scores against R_x: sample mean and sample std (ddof = 1); they set eta_x;
+2. nu_x = s (mean + k_nu sd), phi_x = s (mean + k_phi sd), s = 2m / (n + m),
    k = log(1/alpha) - 1 (5.91 for alpha_nu = 1e-3, 3.61 for alpha_phi = 1e-2);
-3. for each untested older regime k: the same subsets scored against R_k (factor 1),
+3. for each untested older regime k: the same subsets scored against R_k,
    q = empirical beta-quantile; nu_k <- max(phi_k, min(nu_k, q)); sep = (q >= phi_k);
-   det = (q > eta_k,1(1)); T[x][k] = 1 (each ordered pair is tested once).
-Fix C: an alarm during a recall region aborts its cross tests; those pairs stay untested.
+   det = (q > eta_k(1)); T[x][k] = 1 (each ordered pair is tested once).
+An alarm during a recall region aborts its cross tests; those pairs stay untested.
 
-calib_mode:
-* "online" (default): the subset scores are accumulated point by point during the region
-  (``OnlineSubsetScorer``), O(n^2 + L(n + d)) per point and reference, bounded memory, and
-  nothing left to do at the region end.
-* "batch": all subsets are scored in one burst at the region end (``subset_scores``).
-Both give the same subsets and the same scores up to floating-point rounding (~1e-13).
+The subset scores are accumulated point by point during the region (``OnlineSubsetScorer``),
+so nothing is left to compute at the region end. ``subset_scores`` computes the same scores
+in one batch; it is the reference the tests check the online computation against.
 
 Times in every log are one-based observation counts (``model.t``).
 """
 
 import math
-import time
 from collections import deque
 
 import numpy as np
@@ -50,6 +46,7 @@ from model.owcl_pearson import (
 )
 
 SCHEMES = ('auto', 'per-point', 'per-subset')
+FALLBACK_GAMMA = 0.1         # bandwidth if a representative has fewer than two points
 
 
 # ---------------------------------------------------------------------------
@@ -273,38 +270,35 @@ class OnlineSubsetScorer:
 # Model
 # ---------------------------------------------------------------------------
 
-class SubAdaptivePearsonOWRCPD:
-    """Open-world change detection with subsampling-calibrated per-regime thresholds.
+class AdaptiveOWRCPD:
+    """Open-world change detection with per-regime thresholds learned from each regime.
 
     Streaming interface of ``PearsonOWRCPD``: ``update(x)``, ``t``, ``n``,
     ``global_changepoints``, ``recognition_log``, ``regime_log``, ``pearson_div_scores``,
     ``regimes``. There are no global thresholds (``eta`` and ``nu`` are None);
-    ``threshold_log`` holds the kernel-1 detection threshold at each step (NaN when paused).
+    ``threshold_log`` holds the detection threshold at each step (NaN when paused).
 
     Parameters
     ----------
     n, m, k_conf : representative / batch length, detection window (n > m), confirmations.
     L : learning-region length (>= m).
-    alpha_ep : episode false-alarm level, split equally over the detection kernels.
+    bandwidth_factor : gamma_x = bandwidth_factor / (2 s_x), s_x = median squared pairwise
+        distance in R_x. One value for all regimes.
+    alpha_ep : episode false-alarm level of the detection schedule.
     alpha_nu, alpha_phi : recognition levels (k = log(1/alpha) - 1).
     beta : Neyman-Pearson cap level (empirical quantile of the cross scores).
     t_star : offset of the time-uniform schedule (default n).
-    reg_lambda, gamma, factor, normalize_distance : as in ``PearsonOWRCPD`` (median heuristic
-        always on; gamma is its fallback).
-    det_factors : bandwidth factors of the detection kernels (default (1, 8)); the first must
-        equal ``factor`` and is the recognition kernel.
+    reg_lambda : Pearson regularization lambda.
     n_subsets : S, the number of random m-subsets of the region.
     seed : run seed; subsets use default_rng([seed, regime, visit]).
-    calib_mode : "online" (default) or "batch" (see the module docstring).
-    online_scheme : "auto", "per-point" or "per-subset" (online mode only).
-    record_timing : record the time per region point and at each region end.
+    online_scheme : "auto", "per-point" or "per-subset" (see ``OnlineSubsetScorer``).
     """
 
-    def __init__(self, n, m, k_conf, L, alpha_ep=1e-3, alpha_nu=1e-3, alpha_phi=1e-2, beta=0.05,
-                 t_star=None, reg_lambda=0.1, gamma=0.1, factor=1.0, normalize_distance=False,
-                 det_factors=(1.0, 8.0), n_subsets=500, seed=0, calib_mode='online',
-                 online_scheme='auto', record_timing=False, verbose=True):
-        validate_parameters(n, m, k_conf, gamma, factor, reg_lambda)
+    def __init__(self, n, m, k_conf, L, bandwidth_factor=2.0, alpha_ep=1e-3, alpha_nu=1e-3,
+                 alpha_phi=1e-2, beta=0.05, t_star=None, reg_lambda=0.1, n_subsets=500, seed=0,
+                 online_scheme='auto', verbose=True):
+        bandwidth_factor = float(bandwidth_factor)
+        validate_parameters(n, m, k_conf, FALLBACK_GAMMA, bandwidth_factor, reg_lambda)
         if not n > m:
             raise ValueError(f'Window lengths must satisfy n > m (got n={n}, m={m})')
         for name, value in (('alpha_nu', alpha_nu), ('alpha_phi', alpha_phi), ('beta', beta),
@@ -315,36 +309,24 @@ class SubAdaptivePearsonOWRCPD:
             raise ValueError('alpha_nu must not exceed alpha_phi (so that phi <= nu)')
         if not isinstance(L, (int, np.integer)) or isinstance(L, (bool, np.bool_)) or L < m:
             raise ValueError(f'L must be an integer >= m to draw m-subsets (got L={L!r}, m={m})')
-        det_factors = tuple(float(f) for f in det_factors)
-        if not det_factors or det_factors[0] != float(factor) or len(set(det_factors)) != len(det_factors) \
-                or any(f <= 0 for f in det_factors):
-            raise ValueError(f'det_factors must be distinct positive values starting with factor={factor} '
-                             f'(got {det_factors!r})')
         t_star = n if t_star is None else t_star
         if not isinstance(t_star, (int, np.integer)) or t_star < 1:
             raise ValueError(f't_star must be a positive integer (got {t_star!r})')
         if not isinstance(n_subsets, (int, np.integer)) or n_subsets < 2:
             raise ValueError(f'n_subsets must be an integer >= 2 (got {n_subsets!r})')
-        if calib_mode not in ('online', 'batch'):
-            raise ValueError(f'calib_mode must be "online" or "batch" (got {calib_mode!r})')
         if online_scheme not in SCHEMES:
             raise ValueError(f'online_scheme must be one of {SCHEMES} (got {online_scheme!r})')
 
         self.n, self.m, self.k_conf, self.L = n, m, k_conf, int(L)
+        self.bandwidth_factor = bandwidth_factor
         self.alpha_ep, self.alpha_nu, self.alpha_phi, self.beta = alpha_ep, alpha_nu, alpha_phi, beta
         self.t_star = int(t_star)
         self.reg_lambda = reg_lambda
-        self.gamma = gamma                   # bandwidth of the current regime (kernel 1)
-        self.initial_gamma = gamma
-        self.factor = factor
-        self.dynamic_gamma = True
-        self.normalize_distance = normalize_distance
-        self.det_factors = det_factors
+        self.gamma = FALLBACK_GAMMA          # bandwidth of the current regime
         self.n_subsets = int(n_subsets)
         self.seed = int(seed)
         self.shrink = 2 * m / (n + m)        # s: m-subset scale -> n-batch scale
-        self.calib_mode, self.online_scheme = calib_mode, online_scheme
-        self.record_timing = record_timing
+        self.online_scheme = online_scheme
         self.verbose = verbose
         self.eta = None                      # no global thresholds
         self.nu = None
@@ -354,11 +336,11 @@ class SubAdaptivePearsonOWRCPD:
         self.state = 'INIT_REGIME'
         self.buffer = []                     # INIT: first n observations; then B
         self.active_regime_id = -1
-        self._detector = None                # factor -> SlidingWindowScorer (window m)
+        self._detector = None                # SlidingWindowScorer (window m)
         self._region = None
         self._steps = 0                      # detection steps since the last resume
-        self._recent = {}                    # factor -> deque of (score, threshold), last k_conf
-        self._consec = {}                    # factor -> consecutive exceedances
+        self._recent = deque(maxlen=k_conf)  # (score, threshold) of the last k_conf steps
+        self._consec = 0                     # consecutive exceedances
         self._visits = {}                    # regime -> number of regions run so far
 
         # Memory
@@ -374,50 +356,37 @@ class SubAdaptivePearsonOWRCPD:
         self.nu_adjustments = []             # every application of the Neyman-Pearson cap
         self.region_log = []                 # learning regions
         self.calibration_log = []            # subset statistics and thresholds per calibration
-        self.abort_log = []                  # Fix C: cross tests aborted by an alarm
+        self.abort_log = []                  # cross tests aborted by an alarm
         self.alarm_log = []                  # every alarm: scores and thresholds of the run
         self.resume_log = []                 # times detection resumed (t restarts)
-        self.timing = dict(region_point=[], region_end=[], schemes=[])
 
     # -- kernel / scores ---------------------------------------------------------
     def _rbf_kernel(self, X, Y, gamma_override=None):
         g = self.gamma if gamma_override is None else gamma_override
-        return np.exp(-g * squared_distances(X, Y, normalize=self.normalize_distance))
+        return np.exp(-g * squared_distances(X, Y))
 
     def _kernel(self, X, Y, gamma):
         return self._rbf_kernel(X, Y, gamma_override=gamma)
 
     def score(self, Z, regime):
-        """D_lambda(Z ; R_regime) with the regime's kernel 1, via ``pearson_score``."""
+        """D_lambda(Z ; R_regime) via ``pearson_score``."""
         return pearson_score(self, Z, regime['X'], regime['W'], regime['mu_K'], regime['gamma'])
 
     def _make_regime(self, X):
         X = np.asarray(X, dtype=float)
-        distances = squared_distances(X, X, normalize=self.normalize_distance)
-        gamma = median_gamma(distances, self.factor, self.initial_gamma)
+        distances = squared_distances(X, X)
+        gamma = median_gamma(distances, self.bandwidth_factor, FALLBACK_GAMMA)
         K = np.exp(-gamma * distances)
-        regime = {'X': X, 'W': inverse_gram(K, self.reg_lambda), 'mu_K': np.mean(K, axis=1),
-                  'gamma': gamma, 'nu': None, 'phi': None, 'eta': None, 'nu_initial': None,
-                  'created': self.t, 'calibrated_at': None, 'views': {}}
-        for f in self.det_factors[1:]:
-            gamma_f = median_gamma(distances, f, self.initial_gamma)
-            K = np.exp(-gamma_f * distances)
-            regime['views'][f] = {'X': X, 'W': inverse_gram(K, self.reg_lambda),
-                                  'mu_K': np.mean(K, axis=1), 'gamma': gamma_f}
-        return regime
-
-    def _view(self, regime, f):
-        """The reference (X, W, mu_K, gamma) of a regime under detection factor f."""
-        return regime if f == self.det_factors[0] else regime['views'][f]
+        return {'X': X, 'W': inverse_gram(K, self.reg_lambda), 'mu_K': np.mean(K, axis=1),
+                'gamma': gamma, 'nu': None, 'phi': None, 'eta': None, 'nu_initial': None,
+                'score_mean': None, 'score_sd': None, 'created': self.t, 'calibrated_at': None}
 
     # -- thresholds --------------------------------------------------------------
-    def eta_at(self, regime_id, t, f=None):
-        """Detection threshold of kernel f (default: kernel 1) at step t >= 1 after a resume."""
+    def eta_at(self, regime_id, t):
+        """Detection threshold of a regime at step t >= 1 after a resume."""
         regime = self.regimes[regime_id]
-        f = self.det_factors[0] if f is None else f
-        share = self.alpha_ep / len(self.det_factors)
-        alpha = share * self.t_star / ((t + self.t_star) * (t + self.t_star + 1))
-        return regime['sub_mean'][f] + exp_k(alpha) * regime['sub_sd'][f]
+        alpha = self.alpha_ep * self.t_star / ((t + self.t_star) * (t + self.t_star + 1))
+        return regime['score_mean'] + exp_k(alpha) * regime['score_sd']
 
     # -- logging -----------------------------------------------------------------
     def _say(self, message):
@@ -427,13 +396,8 @@ class SubAdaptivePearsonOWRCPD:
     def regime_summary(self):
         """Per-regime thresholds, subset statistics, creation time and adjustments."""
         return [dict(regime=i, created=r['created'], calibrated_at=r['calibrated_at'],
-                     gamma=r['gamma'],
-                     gamma_by_factor={str(f): v['gamma'] for f, v in r['views'].items()},
-                     nu_initial=r['nu_initial'], nu=r['nu'], phi=r['phi'], eta=r['eta'],
-                     eta_by_factor={str(f): v for f, v in r.get('eta_by_factor', {}).items()},
-                     mu_m=r.get('mu_m'), sigma_m=r.get('sigma_m'),
-                     sub_mean={str(f): v for f, v in r.get('sub_mean', {}).items()},
-                     sub_sd={str(f): v for f, v in r.get('sub_sd', {}).items()},
+                     gamma=r['gamma'], nu_initial=r['nu_initial'], nu=r['nu'], phi=r['phi'],
+                     eta=r['eta'], score_mean=r['score_mean'], score_sd=r['score_sd'],
                      L_used=r.get('L_used'),
                      adjustments=[a for a in self.nu_adjustments if a['regime'] == i])
                 for i, r in enumerate(self.regimes)]
@@ -446,8 +410,8 @@ class SubAdaptivePearsonOWRCPD:
     def _resume(self):
         self.state = 'ACTIVE'
         self._steps = 0
-        self._recent = {f: deque(maxlen=self.k_conf) for f in self.det_factors}
-        self._consec = {f: 0 for f in self.det_factors}
+        self._recent = deque(maxlen=self.k_conf)
+        self._consec = 0
         self.resume_log.append(dict(time=self.t, regime=self.active_regime_id))
 
     def _recognize(self):
@@ -474,9 +438,7 @@ class SubAdaptivePearsonOWRCPD:
         regime = self.regimes[x]
         self.active_regime_id = x
         self.gamma = regime['gamma']
-        self._detector = {f: SlidingWindowScorer(self._kernel, self._view(regime, f),
-                                                 self.reg_lambda, self.m)
-                          for f in self.det_factors}
+        self._detector = SlidingWindowScorer(self._kernel, regime, self.reg_lambda, self.m)
         cross = [k for k in range(len(self.regimes))
                  if k != x and not self.pairs.get((x, k), {}).get('T', 0)]
         if not is_new and not cross:
@@ -487,28 +449,18 @@ class SubAdaptivePearsonOWRCPD:
                 else 'calibration' if is_new else 'cross-test (parallel)')
         visit = self._visits.get(x, 0)
         self._visits[x] = visit + 1
+        refs, keys = ([regime], [('own', x)]) if is_new else ([], [])
+        for k in cross:
+            refs.append(self.regimes[k])
+            keys.append(('cross', k))
+        scorer = OnlineSubsetScorer(self._kernel, refs, self.reg_lambda,
+                                    self.draw_subsets(x, visit, self.L), self.L, self.online_scheme)
         region = dict(regime=x, is_new=is_new, cross=cross, count=0, visit=visit,
-                      parallel=not is_new, points=None, online=None, refs=None, keys=[],
+                      parallel=not is_new, online=scorer, keys=keys,
                       log=dict(regime=x, kind=kind, start=self.t + 1, end=None,
                                planned_end=self.t + self.L, cross_tested=list(cross),
                                completed=False, paused=bool(is_new), aborted=False,
-                               calib_mode=self.calib_mode))
-        refs = []
-        if is_new:
-            for f in self.det_factors:
-                refs.append(self._view(regime, f))
-                region['keys'].append(('own', f))
-        for k in cross:
-            refs.append(self.regimes[k])
-            region['keys'].append(('cross', k))
-        if self.calib_mode == 'online':
-            subsets = self.draw_subsets(x, visit, self.L)
-            region['online'] = OnlineSubsetScorer(self._kernel, refs, self.reg_lambda, subsets,
-                                                  self.L, self.online_scheme)
-            region['log']['online_scheme'] = region['online'].scheme
-            self.timing['schemes'].append(region['online'].scheme)
-        else:
-            region['points'], region['refs'] = [], refs
+                               online_scheme=scorer.scheme))
         self._region = region
         self.region_log.append(region['log'])
         if is_new:
@@ -516,28 +468,21 @@ class SubAdaptivePearsonOWRCPD:
             self._say(f'  -> learning region [{self.t + 1}, {self.t + self.L}] for regime {x}: '
                       f'{kind}' + (f' (cross-test vs {cross})' if cross else ''))
         else:
-            self._resume()             # Fix C: detection runs during the cross-test region
+            self._resume()             # detection runs during the cross-test region
             self._say(f'  -> resume detection on regime {x}; parallel cross-test vs {cross} '
                       f'over [{self.t + 1}, {self.t + self.L}]')
 
     # -- learning region ---------------------------------------------------------
     def _push_region(self, z):
         region = self._region
-        t0 = time.perf_counter() if self.record_timing else None
-        if region['online'] is not None:
-            region['online'].push(z)
-        else:
-            region['points'].append(np.atleast_1d(np.asarray(z, dtype=float)))
-        if t0 is not None:
-            self.timing['region_point'].append(time.perf_counter() - t0)
+        region['online'].push(z)
         region['count'] += 1
         if region['count'] == self.L:
             self._finish_region()
 
     def _feed_region(self, z):
         """New-regime region (detection paused); its points count toward the detection window."""
-        for det in self._detector.values():
-            det.push(z)
+        self._detector.push(z)
         self._push_region(z)
 
     def draw_subsets(self, regime_index, visit, L=None):
@@ -546,52 +491,36 @@ class SubAdaptivePearsonOWRCPD:
         return np.stack([rng.choice(L, size=self.m, replace=False) for _ in range(self.n_subsets)])
 
     def _finish_region(self):
-        t0 = time.perf_counter() if self.record_timing else None
         region, x = self._region, self._region['regime']
-        if region['online'] is not None:
-            scores = region['online'].scores()
-        else:
-            Z = np.asarray(region['points'], dtype=float)
-            subsets = self.draw_subsets(x, region['visit'], len(Z))
-            scores = [subset_scores(self._kernel, ref, self.reg_lambda, Z, subsets)
-                      for ref in region['refs']]
+        scores = region['online'].scores()
         self.calibrate_from_scores(x, dict(zip(region['keys'], scores)), region['cross'],
                                    own=region['is_new'])
         region['log'].update(end=self.t, completed=True)
         self._region = None
         if not region['parallel']:
             self._resume()
-        if t0 is not None:
-            self.timing['region_end'].append(time.perf_counter() - t0)
 
     def calibrate_from_scores(self, x, scores, cross, own=True):
         """Thresholds of regime x (if own) and the cross caps/flags, from the subset scores.
 
-        scores: {('own', f): own scores per kernel f, ('cross', k): scores against R_k}.
+        scores: {('own', x): own scores, ('cross', k): scores against R_k}.
         """
         regime = self.regimes[x]
         if own:
-            stats = {f: (float(np.mean(scores[('own', f)])),
-                         float(np.std(scores[('own', f)], ddof=1))) for f in self.det_factors}
-            s_mean, s_sd = stats[self.det_factors[0]]
-            regime.update(sub_mean={f: v[0] for f, v in stats.items()},
-                          sub_sd={f: v[1] for f, v in stats.items()},
-                          L_used=self.L, subsets=self.n_subsets)
+            own_scores = scores[('own', x)]
+            s_mean, s_sd = float(np.mean(own_scores)), float(np.std(own_scores, ddof=1))
+            regime.update(score_mean=s_mean, score_sd=s_sd, L_used=self.L, subsets=self.n_subsets)
             regime['nu'] = self.shrink * (s_mean + exp_k(self.alpha_nu) * s_sd)
             regime['phi'] = self.shrink * (s_mean + exp_k(self.alpha_phi) * s_sd)
             regime['nu_initial'] = regime['nu']
-            regime['mu_m'], regime['sigma_m'] = s_mean, s_sd
-            regime['eta'] = self.eta_at(x, 1)                      # kernel 1, t = 1 (det flags)
-            regime['eta_by_factor'] = {f: self.eta_at(x, 1, f) for f in self.det_factors}
+            regime['eta'] = self.eta_at(x, 1)                      # t = 1 (det flags)
             regime['calibrated_at'] = self.t
             self.calibration_log.append(dict(
                 time=self.t, regime=x, reference=x, kind='null', L_used=self.L,
-                subsets=self.n_subsets, mean={str(f): v[0] for f, v in stats.items()},
-                sd={str(f): v[1] for f, v in stats.items()}, nu=regime['nu'], phi=regime['phi'],
-                eta1={str(f): v for f, v in regime['eta_by_factor'].items()}))
+                subsets=self.n_subsets, mean=s_mean, sd=s_sd, nu=regime['nu'],
+                phi=regime['phi'], eta1=regime['eta']))
             self._say(f'  [t={self.t}] regime {x} calibrated: nu={regime["nu"]:.4g}, '
-                      f'phi={regime["phi"]:.4g}, eta(1) by factor='
-                      f'{ {f: round(v, 5) for f, v in regime["eta_by_factor"].items()} }')
+                      f'phi={regime["phi"]:.4g}, eta(1)={regime["eta"]:.5g}')
         for k in cross:
             ref = self.regimes[k]
             sc = scores[('cross', k)]
@@ -612,7 +541,7 @@ class SubAdaptivePearsonOWRCPD:
                       f'{ref["nu"]:.4g}, sep={separable}, det={detectable}')
 
     def _abort_parallel(self):
-        """Fix C: an alarm during a recall region drops its cross tests (pairs stay untested)."""
+        """An alarm during a recall region drops its cross tests (pairs stay untested)."""
         region = self._region
         region['log'].update(end=self.t, completed=False, aborted=True, aborted_at=self.t)
         self.abort_log.append(dict(time=self.t, regime=region['regime'],
@@ -622,45 +551,30 @@ class SubAdaptivePearsonOWRCPD:
         self._region = None
 
     # -- detection ---------------------------------------------------------------
-    def _alarm_now(self, regime, factor):
-        recent = self._recent[factor]
+    def _alarm_now(self, regime):
         self.global_changepoints.append(self.t)
         self.alarm_log.append(dict(
-            time=self.t, regime=regime, steps_since_resume=self._steps, source='detection',
-            scale=self.m, factor=factor,
-            scores=[v for v, _ in recent], thresholds=[h for _, h in recent]))
+            time=self.t, regime=regime, steps_since_resume=self._steps,
+            scores=[v for v, _ in self._recent], thresholds=[h for _, h in self._recent]))
         self.buffer = []
         self._detector = None
         self.state = 'COLLECT_B'
 
     def _detect(self):
-        """One detection step with every kernel. Returns (score, eta) of kernel 1 and the
-        kernel that confirmed an alarm (or None)."""
-        x = self.active_regime_id
-        f0 = self.det_factors[0]
-        if self._detector[f0].ready:
+        """One detection step. Returns (score, eta, confirmed alarm)."""
+        if self._detector.ready:
             self._steps += 1
         if self._steps == 0:
-            return np.nan, np.nan, None
-        score_1 = threshold_1 = np.nan
-        fired = None
-        for f in self.det_factors:
-            det = self._detector[f]
-            if not det.ready:
-                continue
-            score = det.score()
-            threshold = self.eta_at(x, self._steps, f)
-            if f == f0:
-                score_1, threshold_1 = score, threshold
-            self._consec[f] = self._consec[f] + 1 if score > threshold else 0
-            self._recent[f].append((float(score), float(threshold)))
-            if fired is None and self._consec[f] >= self.k_conf:
-                fired = f
-        return score_1, threshold_1, fired
+            return np.nan, np.nan, False
+        score = self._detector.score()
+        threshold = self.eta_at(self.active_regime_id, self._steps)
+        self._consec = self._consec + 1 if score > threshold else 0
+        self._recent.append((float(score), float(threshold)))
+        return score, threshold, self._consec >= self.k_conf
 
     # -- streaming ---------------------------------------------------------------
     def update(self, x):
-        """Process one observation; return the kernel-1 detection score (NaN if none)."""
+        """Process one observation; return the detection score (NaN if none)."""
         self.t += 1
         x = np.atleast_1d(np.asarray(x, dtype=float))
         score, threshold = np.nan, np.nan
@@ -691,14 +605,12 @@ class SubAdaptivePearsonOWRCPD:
 
         elif self.state == 'ACTIVE':
             self.regime_log.append(self.active_regime_id)
-            for det in self._detector.values():
-                det.push(x)
+            self._detector.push(x)
             score, threshold, fired = self._detect()
-            if fired is not None:
+            if fired:
                 regime = self.active_regime_id
-                self._say(f'\nTime {self.t}: *** CHANGE CONFIRMED *** (factor {fired:g}, '
-                          f'regime {regime})')
-                self._alarm_now(regime, fired)
+                self._say(f'\nTime {self.t}: *** CHANGE CONFIRMED *** (regime {regime})')
+                self._alarm_now(regime)
                 if self._region is not None:
                     self._abort_parallel()
             if self.state == 'ACTIVE' and self._region is not None:

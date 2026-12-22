@@ -1,27 +1,26 @@
-"""Tables and summary for the v2-SUB1 comparison (written by experiments/run_v2_sub1.py).
+"""Tables and summary of the runs saved by experiments/run_adaptive.py.
 
-Reads results/v2_sub1/runs/ and writes into results/v2_sub1/:
-  table_dev_42_44.csv, table_heldout_55_64.csv, table_gaussian_mnist.csv  (pooled per experiment)
-  per_seed.csv                (every run)
-  false_alarms.csv            (every false alarm, split into stable regime / late detection)
-  cost.csv                    (from bench.json, if present)
+Reads results/adaptive/runs/ and writes into results/adaptive/:
+  table_dev.csv, table_heldout.csv, table_gaussian_mnist.csv  (pooled per experiment and model)
+  per_seed.csv        (every run)
+  false_alarms.csv    (every false alarm, split into stable regime / late detection)
   summary.md
 
-Run:  python -m experiments.analyze_v2_sub1
+Run:  python -m experiments.analyze_adaptive
 """
 
 import csv
 import json
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parent.parent / 'results' / 'v2_sub1'
+OUT = Path(__file__).resolve().parent.parent / 'results' / 'adaptive'
 RUNS = OUT / 'runs'
-MODELS = ('pearson', 'sub1_f2', 'sub1_f1', 'sub')
-LABEL = {'pearson': 'Pearson (paper thresholds)', 'sub1_f2': 'v2-SUB1, factor 2 (main)',
-         'sub1_f1': 'v2-SUB1, factor 1', 'sub': 'v2-SUB (reference)'}
-GROUPS = (('dev_42_44', 'dev', ('T1', 'T2', 'T3'), 'T1-T3, development seeds 42-44 (pooled)'),
-          ('heldout_55_64', 'heldout_55_64', ('T1', 'T2', 'T3'), 'T1-T3, new held-out seeds 55-64 (pooled)'),
-          ('gaussian_mnist', 'dev', ('gaussian', 'mnist_A', 'mnist_B'), 'Gaussian and MNIST, original streams'))
+MODELS = ('pearson', 'adaptive_factor2', 'adaptive_factor1')
+LABEL = {'pearson': 'Pearson (paper thresholds)', 'adaptive_factor2': 'Adaptive, factor 2',
+         'adaptive_factor1': 'Adaptive, factor 1'}
+GROUPS = (('dev', 'dev', ('T1', 'T2', 'T3'), 'T1-T3, development seeds (pooled)'),
+          ('heldout', 'heldout', ('T1', 'T2', 'T3'), 'T1-T3, held-out seeds (pooled)'),
+          ('gaussian_mnist', 'dev', ('gaussian', 'mnist_A', 'mnist_B'), 'Gaussian and MNIST'))
 COLUMNS = ['experiment', 'model', 'runs', 'det', 'changes', 'mean_delay', 'fa', 'fa_stable', 'fa_late',
            'disc', 'disc_total', 'ret', 'ret_total', 'correct_assign', 'detected']
 
@@ -60,7 +59,7 @@ def false_alarms(run):
         later = [c for c in cps if c > fa][:2]
         rows.append(dict(model=run['model'], experiment=run['experiment'], seed=run['config']['seed'],
                          time=fa, regime=a.get('regime'), score=a.get('score'),
-                         threshold=a.get('threshold'), factor=a.get('factor'),
+                         threshold=a.get('threshold'),
                          steps_since_resume=a.get('steps_since_resume'), stable=stable, kind=kind,
                          cascade='yes' if any(c in bad for c in later) else 'no'))
     return rows
@@ -113,7 +112,7 @@ def f2_worse(rows):
     by = {(r['experiment'], r['model']): r for r in rows}
     out = []
     for exp in dict.fromkeys(r['experiment'] for r in rows):
-        a, b = by.get((exp, 'sub1_f2')), by.get((exp, 'sub1_f1'))
+        a, b = by.get((exp, 'adaptive_factor2')), by.get((exp, 'adaptive_factor1'))
         if not a or not b:
             continue
         worse = []
@@ -130,18 +129,12 @@ def f2_worse(rows):
 
 
 def main():
-    summary = ['# v2-SUB1 (one kernel per regime): results', '',
+    summary = ['# Adaptive Pearson and Pearson: results', '',
                'Models run on identical streams (same stream hash per experiment and seed). '
-               'Levels fixed in advance: alpha_ep = 1e-3 (full, one kernel), alpha_nu = 1e-3, '
-               'alpha_phi = 1e-2, beta = 0.05, S = 500, t0 = n, k_conf = 6, lambda = 0.1. '
-               'Nothing was tuned. Held-out seeds 55-64 are new.', '',
+               'Adaptive levels: alpha_ep = 1e-3, alpha_nu = 1e-3, alpha_phi = 1e-2, beta = 0.05, '
+               'S = 500, t* = n, k_conf = 6, lambda = 0.1. Pearson uses the paper thresholds.', '',
                'FA kinds: **stable regime** = the change before the alarm was already alarmed '
                '(or no change yet); **late detection** = first alarm after a change, past the tolerance.', '']
-    checks = [p for p in ('reproduction_check.txt', 'null_episodes.txt') if (OUT / p).exists()]
-    if checks:
-        summary += ['## Checks', '']
-        for p in checks:
-            summary += [line for line in (OUT / p).read_text(encoding='utf-8').splitlines()] + ['']
     per_seed, all_fa, worse_all = [], [], []
     for name, folder, exps, title in GROUPS:
         rows = []
@@ -162,7 +155,7 @@ def main():
         worse_all += [(name, exp, w) for exp, w in f2_worse(rows)]
     write_csv(OUT / 'per_seed.csv', per_seed, ['group', 'seed'] + COLUMNS)
     fa_cols = ['group', 'model', 'experiment', 'seed', 'time', 'regime', 'score', 'threshold',
-               'factor', 'steps_since_resume', 'stable', 'kind', 'cascade']
+               'steps_since_resume', 'stable', 'kind', 'cascade']
     write_csv(OUT / 'false_alarms.csv', all_fa, fa_cols)
 
     stable = [f for f in all_fa if f['stable']]
@@ -196,22 +189,6 @@ def main():
         summary.append('Nowhere: factor 2 is equal or better than factor 1 on every metric.')
     summary += ['']
 
-    bench_path = OUT / 'bench.json'
-    if bench_path.exists():
-        bench = json.loads(bench_path.read_text(encoding='utf-8'))
-        cols = ['tier', 'model', 'points', 'mean_ms_per_point', 'detect_ms_per_step', 'region_point_ms',
-                'region_point_max_ms', 'region_end_ms', 'regimes', 'regime_kb_median']
-        write_csv(OUT / 'cost.csv', bench, cols)
-        summary += ['## Cost (seed 42, sequential, one process)', '',
-                    '| Tier | Model | ms/point (whole stream) | ms per detection step | ms per region point (mean / max) | ms at region end | memory per regime (KB) |',
-                    '|---|---|---:|---:|---:|---:|---:|']
-        for b in bench:
-            summary.append(f"| {b['tier']} | {LABEL[b['model']]} | {b['mean_ms_per_point']:.2f} | "
-                           f"{b['detect_ms_per_step']:.2f} | {b['region_point_ms']:.2f} / "
-                           f"{b['region_point_max_ms']:.2f} | {b['region_end_ms']:.2f} | "
-                           f"{b['regime_kb_median']:.0f} |")
-        summary += ['', 'Memory per regime = stored arrays (R, the inverse G, row means, and for v2-SUB '
-                    "the factor-8 kernel's own G and row means).", '']
     (OUT / 'summary.md').write_text('\n'.join(summary) + '\n', encoding='utf-8')
     print('\n'.join(summary))
 
