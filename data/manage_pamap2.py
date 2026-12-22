@@ -1,26 +1,32 @@
-import os
 import urllib.request
 import zipfile
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
-def download_and_extract_pamap2(data_dir="data/PAMAP2_Dataset"):
-    """Downloads and extracts the PAMAP2 dataset if it doesn't already exist."""
-    url = "https://archive.ics.uci.edu/ml/machine-learning-databases/00231/PAMAP2_Dataset.zip"
-    zip_path = "data/PAMAP2_Dataset.zip"
-    
-    if not os.path.exists(data_dir):
-        print("Downloading PAMAP2 Dataset (this may take a moment)...")
-        os.makedirs("data", exist_ok=True)
-        urllib.request.urlretrieve(url, zip_path)
-        
-        print("Extracting PAMAP2 Dataset...")
-        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-            zip_ref.extractall("data/")
-        os.remove(zip_path)
-        print("PAMAP2 ready.")
-    else:
-        print("PAMAP2 Dataset already exists locally. Skipping download.")
+# Next to this module (data/), whatever the current working directory.
+DATA_DIR = Path(__file__).resolve().parent
+DEFAULT_DATA_DIR = DATA_DIR / 'PAMAP2_Dataset'
+DATASET_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/00231/PAMAP2_Dataset.zip"
+
+
+def download_and_extract_pamap2(data_dir=DEFAULT_DATA_DIR):
+    """Download and extract the PAMAP2 dataset into data_dir if it is not there yet."""
+    data_dir = Path(data_dir)
+    if data_dir.exists():
+        print(f"PAMAP2 Dataset already exists in {data_dir}. Skipping download.")
+        return
+    print("Downloading PAMAP2 Dataset (this may take a moment)...")
+    data_dir.parent.mkdir(parents=True, exist_ok=True)
+    zip_path = data_dir.parent / 'PAMAP2_Dataset.zip'
+    urllib.request.urlretrieve(DATASET_URL, zip_path)
+    print("Extracting PAMAP2 Dataset...")
+    with zipfile.ZipFile(zip_path, 'r') as zip_ref:      # the archive holds PAMAP2_Dataset/
+        zip_ref.extractall(data_dir.parent)
+    zip_path.unlink()
+    print(f"PAMAP2 ready in {data_dir}.")
+
 
 def _load_activity_blocks(feature_columns, block_size, blocks_per_activity, activity_mapping=None,
                           *, subject_id=101):
@@ -40,7 +46,7 @@ def _load_activity_blocks(feature_columns, block_size, blocks_per_activity, acti
         if act not in mapping.values() or not isinstance(count, (int, np.integer)) or count < 1:
             raise ValueError("Activity IDs and block counts must be valid")
     download_and_extract_pamap2()
-    file_path = f"data/PAMAP2_Dataset/Protocol/subject{subject_id}.dat"
+    file_path = DEFAULT_DATA_DIR / 'Protocol' / f'subject{subject_id}.dat'
     print(f"Parsing {file_path}...")
     df = pd.read_csv(file_path, sep=r"\s+", header=None,
                      usecols=[0, 1] + list(feature_columns))
