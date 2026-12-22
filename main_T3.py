@@ -1,8 +1,7 @@
 """ICASSP section 5.2, T3: common mean and common variance."""
 
-import matplotlib
-matplotlib.use('Qt5Agg')
 import matplotlib.pyplot as plt
+
 from data.generation import generate_moment_matched_stream
 from model.owcl_mmd import OWR_CPD
 from model.owcl_pearson import PearsonOWRCPD

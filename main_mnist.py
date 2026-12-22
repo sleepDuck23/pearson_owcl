@@ -69,12 +69,6 @@ def build_mnist_stream(sequence, evaluation_pools, samples_per_digit=300, offset
     return np.vstack(segments), cps
 
 
-def generate_mnist_stream(sequence, samples_per_digit=300):
-    """Compatibility helper; the main below loads/splits the dataset only once."""
-    _, pools = load_mnist_partitions()
-    return build_mnist_stream(sequence, pools, samples_per_digit)
-
-
 def build_models():
     """Edit every model parameter here; the shared runner uses these instances as-is."""
     return {

@@ -7,15 +7,6 @@ convert both alarm and decision times exactly once at the evaluator boundary.
 import numpy as np
 
 
-def get_regime_sequence(regime_log):
-    seq, previous = [], None
-    for regime in regime_log:
-        if regime != -1 and regime != previous:
-            seq.append(regime)
-        previous = regime
-    return " -> ".join(map(str, seq)) if seq else "None"
-
-
 def detection_indices(model):
     """Confirmed alarm indices, never backdated to threshold crossing."""
     return [int(t) - 1 for t in model.global_changepoints]
@@ -71,10 +62,6 @@ def evaluate_changepoints(true_cps, detected_cps, max_delay, *, stream_length=No
                 false_alarm_count=len(false_alarms), delay_sum=sum(delays),
                 mean_delay=float(np.mean(delays)) if delays else None,
                 max_delay=int(max_delay))
-
-
-def calculate_delays(true_cps, detected_cps, max_delay):
-    return evaluate_changepoints(true_cps, detected_cps, max_delay)["delays"]
 
 
 def evaluate_recognition(true_labels, model, detection_result):
@@ -182,15 +169,3 @@ def comparison_table(metrics):
     for label, value in rows:
         lines.append(f"| {label} | {value(metrics['MMD'])} | {value(metrics['Pearson'])} |")
     return '\n'.join(lines)
-
-
-def print_detection_summary(true_cps, model, max_delay, true_labels=None):
-    """Compatibility summary; benchmark runners use the side-by-side table."""
-    result = (evaluate_model(true_cps, true_labels, model, max_delay) if true_labels is not None
-              else evaluate_changepoints(true_cps, detection_indices(model), max_delay,
-                                         stream_length=model.t, warmup_end=model.n))
-    print(f"  Alarm tolerance: {max_delay} samples (inclusive)")
-    print(f"  Detected changes: {result['detected_count']}/{result['change_total']}")
-    print(f"  False alarms: {result['false_alarm_count']}")
-    print(f"  Mean delay: {result['mean_delay'] if result['mean_delay'] is not None else 'N/A'}")
-    return result
