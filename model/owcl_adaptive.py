@@ -6,7 +6,14 @@ or recognition thresholds to tune. The score is the Pearson score of ``model.owc
 Per regime x the model stores a fixed representative R_x (n observations), one RBF bandwidth
 gamma_x = bandwidth_factor / (2 s_x), with s_x the median squared pairwise distance in R_x
 (floor 1e-5), and G_x = (K_R + n lambda I)^-1. This single kernel is used for detection,
-calibration, recognition and the cap; nothing is replaced after creation.
+calibration, recognition and the cap; nothing is replaced after creation. A recalled regime
+reuses its stored G.
+
+Building a new regime without a full inverse: the squared distances within B are accumulated
+point by point while B arrives. When B is complete, the median gives gamma_x, and K_R and mu_K
+follow from the stored distances. G_x is then built by Schur updates (``schur_append``), adding
+one point of R_x at a time with n lambda for the final n from the first update on; each update
+costs O(r^2), and delta = 1 + n lambda - v^T G v >= n lambda.
 
 Detection (time-uniform schedule):
 * Score the last m observations against R_cur.
@@ -29,8 +36,15 @@ untested pairs: detection keeps running). From S random m-subsets of the region 
 An alarm during a recall region aborts its cross tests; those pairs stay untested.
 
 The subset scores are accumulated point by point during the region (``OnlineSubsetScorer``),
-so nothing is left to compute at the region end. ``subset_scores`` computes the same scores
-in one batch; it is the reference the tests check the online computation against.
+so nothing is left to compute at the region end. Schedule of a new regime's region, with
+h = floor(L/2):
+* arrivals 1..h: up to ceil(n/h) Schur updates of G_x each, until G_x is complete; each point
+  z_t is stored with a(z_t) = k(R_x, z_t) - mu_K, and its own scores wait;
+* arrivals h+1..L: up to two waiting points per arrival are scored against R_x, in arrival
+  order (g = G_x a(z), the pair values h, the running subset sums), which clears the queue by L;
+* older regimes (cross tests) already have their G and are scored from arrival 1.
+``subset_scores`` computes the same scores in one batch; it is the reference the tests check
+the online computation against.
 
 Times in every log are one-based observation counts (``model.t``).
 """
@@ -41,8 +55,7 @@ from collections import deque
 import numpy as np
 
 from model.owcl_pearson import (
-    inverse_gram, median_gamma, operator_distance, pearson_score, squared_distances,
-    validate_parameters,
+    median_gamma, operator_distance, pearson_score, squared_distances, validate_parameters,
 )
 
 SCHEMES = ('auto', 'per-point', 'per-subset')
@@ -70,6 +83,29 @@ def adjust_nu(nu, phi, q_beta):
 
 
 # ---------------------------------------------------------------------------
+# Gram inverse by Schur updates
+# ---------------------------------------------------------------------------
+
+def schur_append(G, r, K, n_lambda):
+    """Grow G = (K[:r, :r] + n_lambda I)^-1, held in G[:r, :r], to r + 1 points, in place.
+
+    v = K[:r, r], u = G v, delta = K[r, r] + n_lambda - v^T u (= 1 + n lambda - v^T u for an
+    RBF kernel), and
+        G_new = [[G + u u^T / delta, -u / delta], [-u^T / delta, 1 / delta]].
+    n_lambda is the final n times lambda from the first update on. G must be (n x n) storage.
+    Returns delta (>= n_lambda in exact arithmetic, since K is positive semi-definite).
+    """
+    v = K[:r, r]
+    u = G[:r, :r] @ v
+    delta = float(K[r, r] + n_lambda - v @ u)
+    if r:
+        G[:r, :r] += np.outer(u, u) / delta
+        G[:r, r] = G[r, :r] = -u / delta
+    G[r, r] = 1.0 / delta
+    return delta
+
+
+# ---------------------------------------------------------------------------
 # Scores
 # ---------------------------------------------------------------------------
 
@@ -86,7 +122,8 @@ class SlidingWindowScorer:
         self.R = np.asarray(reference['X'], dtype=float)
         if self.R.ndim == 1:
             self.R = self.R[:, None]
-        self.G, self.mu_K = reference['W'], np.asarray(reference['mu_K'], dtype=float)
+        self.reference = reference               # G = reference['W'] is read when scoring
+        self.mu_K = np.asarray(reference['mu_K'], dtype=float)
         self.gamma, self.reg_lambda, self.w = reference['gamma'], reg_lambda, int(w)
         self.mean_K_R = float(np.mean(self.mu_K))
         self.Z = deque()
@@ -127,7 +164,8 @@ class SlidingWindowScorer:
         w = self.w
         h = self.h_sum / w
         mmd_squared = self.mean_K_R + self.S_ZZ / (w * w) - 2 * float(np.mean(h))
-        return 0.5 * operator_distance(mmd_squared, h - self.mu_K, self.G, self.reg_lambda)
+        return 0.5 * operator_distance(mmd_squared, h - self.mu_K, self.reference['W'],
+                                       self.reg_lambda)
 
 
 def subset_scores(kernel, reference, reg_lambda, Z, subsets, chunk=None):
@@ -165,25 +203,32 @@ def subset_scores(kernel, reference, reg_lambda, Z, subsets, chunk=None):
 class OnlineSubsetScorer:
     """The subset scores of a region, accumulated point by point, for several references.
 
-    Identity used (RBF kernel, W = (K_R + n lambda I)^-1, mu_K = row means of K_R,
+    Identity used (RBF kernel, G = (K_R + n lambda I)^-1, mu_K = row means of K_R,
     c = mean K_R): for a subset {z_i} of m points, with a_i = k(R, z_i) - mu_K and
     mu_hat(z) = mean k(R, z),
 
         D_lambda = max(0, sum_{i,j} h(z_i, z_j) / (2 m^2)),
-        h(z_p, z_t) = (1/lambda) [k(z_p, z_t) - mu_hat(z_p) - mu_hat(z_t) + c - a_p^T W a_t],
+        h(z_p, z_t) = (1/lambda) [k(z_p, z_t) - mu_hat(z_p) - mu_hat(z_t) + c - a_p^T G a_t],
 
     which is algebraically ``subset_scores``. Rows of the plan are sorted by position (a
     score does not depend on member order); an inverse map lists, for each position t, the
     subsets containing t and t's rank in each, so the members before t are plan[j, :rank].
 
+    Each reference processes the region points in arrival order. A reference listed in
+    ``deferred`` (a new regime whose G is still being built) only stores a(z_t) and mu_hat(z_t)
+    on arrival; ``advance`` processes its pending points later, once its G is complete. The
+    other references are processed on arrival. G is read from ``reference['W']`` when a point
+    is processed.
+
     Schemes (picked by memory unless forced):
     * "per-point" (S >= L): keep a_p and mu_hat(z_p) per region point (L x n per reference).
     * "per-subset" (S < L): each subset keeps V_j = sum of a_p over its members so far and
-      the sum of their mu_hat (S x n per reference); the cross term is V_j^T W a_t.
-    Region points (L x d, shared by all references) are kept for k(z_p, z_t).
+      the sum of their mu_hat (S x n per reference); the cross term is V_j^T G a_t.
+    Region points (L x d, shared by all references) are kept for k(z_p, z_t). A deferred
+    reference also holds its pending a vectors (at most L x n).
     """
 
-    def __init__(self, kernel, references, reg_lambda, subsets, L, scheme='auto'):
+    def __init__(self, kernel, references, reg_lambda, subsets, L, scheme='auto', deferred=()):
         subsets = np.asarray(subsets)
         self.S, self.m = subsets.shape
         if scheme not in SCHEMES:
@@ -198,13 +243,13 @@ class OnlineSubsetScorer:
         self.inv_start = np.searchsorted(pos[order], np.arange(self.L + 1))
         self.Z = None                                              # L x d, shared
         self.refs = []
-        for ref in references:
+        for i, ref in enumerate(references):
             R = np.asarray(ref['X'], dtype=float)
             R = R.reshape(len(R), -1)
             mu_K = np.asarray(ref['mu_K'], dtype=float)
             n = len(R)
-            st = dict(R=R, W=np.asarray(ref['W'], dtype=float), mu_K=mu_K, gamma=ref['gamma'],
-                      c=float(np.mean(mu_K)), acc=np.zeros(self.S))
+            st = dict(ref=ref, R=R, mu_K=mu_K, gamma=ref['gamma'], c=float(np.mean(mu_K)),
+                      acc=np.zeros(self.S), done=0, deferred=i in deferred, pending=deque())
             if self.scheme == 'per-point':
                 st.update(A=np.empty((self.L, n)), mu_hat=np.empty(self.L))
             else:
@@ -212,50 +257,68 @@ class OnlineSubsetScorer:
             self.refs.append(st)
 
     def push(self, z):
+        """Store the next region point; process it now for every reference not deferred."""
         z = np.atleast_1d(np.asarray(z, dtype=float)).ravel()
-        t = self.t
         if self.Z is None:
             self.Z = np.empty((self.L, len(z)))
-        self.Z[t] = z
+        self.Z[self.t] = z
+        self.t += 1
+        for st in self.refs:
+            kz = self.kernel(st['R'], z[None, :], st['gamma'])[:, 0]       # n
+            a, muh = kz - st['mu_K'], float(kz.mean())
+            if st['deferred']:
+                st['pending'].append((a, muh))
+            else:
+                self._process(st, a, muh)
+
+    def pending(self, index):
+        return len(self.refs[index]['pending'])
+
+    def advance(self, index, count):
+        """Process up to `count` pending points of a deferred reference, in arrival order."""
+        st = self.refs[index]
+        for _ in range(min(count, len(st['pending']))):
+            self._process(st, *st['pending'].popleft())
+
+    def _process(self, st, a, muh):
+        t = st['done']
+        z = self.Z[t]
         s0, s1 = self.inv_start[t], self.inv_start[t + 1]
         subs, ranks = self.inv_sub[s0:s1], self.inv_rank[s0:s1]
         idx = self.plan[subs]                                      # k x m positions
         mask = np.arange(self.m)[None, :] < ranks[:, None]         # earlier members
         idx_safe = np.where(mask, idx, 0)
         zt = z[None, :]
-        for st in self.refs:
-            kz = self.kernel(st['R'], zt, st['gamma'])[:, 0]       # n
-            a = kz - st['mu_K']
-            muh = float(kz.mean())
-            g = st['W'] @ a                                        # O(n^2)
-            kzz = float(self.kernel(zt, zt, st['gamma'])[0, 0])
-            diag = (kzz - 2 * muh + st['c'] - float(a @ g)) / self.lam
-            if t > 0 and len(subs):
-                kp = self.kernel(self.Z[:t], zt, st['gamma'])[:, 0]          # t
-                if self.scheme == 'per-point':
-                    row = np.zeros(self.L)
-                    row[:t] = (kp - st['mu_hat'][:t] - muh + st['c'] - st['A'][:t] @ g) / self.lam
-                    pair = np.where(mask, row[idx_safe], 0.0).sum(axis=1)
-                else:
-                    kfull = np.zeros(self.L)
-                    kfull[:t] = kp
-                    ksum = np.where(mask, kfull[idx_safe], 0.0).sum(axis=1)
-                    pair = (ksum - st['msum'][subs] - ranks * muh + ranks * st['c']
-                            - st['V'][subs] @ g) / self.lam
-                st['acc'][subs] += diag + 2 * pair
-            else:
-                st['acc'][subs] += diag
+        g = st['ref']['W'] @ a                                     # O(n^2)
+        kzz = float(self.kernel(zt, zt, st['gamma'])[0, 0])
+        diag = (kzz - 2 * muh + st['c'] - float(a @ g)) / self.lam
+        if t > 0 and len(subs):
+            kp = self.kernel(self.Z[:t], zt, st['gamma'])[:, 0]              # t
             if self.scheme == 'per-point':
-                st['A'][t], st['mu_hat'][t] = a, muh
+                row = np.zeros(self.L)
+                row[:t] = (kp - st['mu_hat'][:t] - muh + st['c'] - st['A'][:t] @ g) / self.lam
+                pair = np.where(mask, row[idx_safe], 0.0).sum(axis=1)
             else:
-                st['V'][subs] += a
-                st['msum'][subs] += muh
-        self.t += 1
+                kfull = np.zeros(self.L)
+                kfull[:t] = kp
+                ksum = np.where(mask, kfull[idx_safe], 0.0).sum(axis=1)
+                pair = (ksum - st['msum'][subs] - ranks * muh + ranks * st['c']
+                        - st['V'][subs] @ g) / self.lam
+            st['acc'][subs] += diag + 2 * pair
+        else:
+            st['acc'][subs] += diag
+        if self.scheme == 'per-point':
+            st['A'][t], st['mu_hat'][t] = a, muh
+        else:
+            st['V'][subs] += a
+            st['msum'][subs] += muh
+        st['done'] += 1
 
     def scores(self):
         """Subset scores per reference, in the row order of the subsets given."""
-        if self.t != self.L:
-            raise RuntimeError(f'region incomplete: {self.t} of {self.L} points')
+        if self.t != self.L or any(st['done'] != self.L for st in self.refs):
+            raise RuntimeError(f'region incomplete: {self.t} of {self.L} points received, '
+                               f'{[st["done"] for st in self.refs]} processed')
         return [np.maximum(0.0, st['acc'] / (2.0 * self.m * self.m)) for st in self.refs]
 
     def predicted_bytes(self):
@@ -335,6 +398,7 @@ class AdaptiveOWRCPD:
         self.t = 0
         self.state = 'INIT_REGIME'
         self.buffer = []                     # INIT: first n observations; then B
+        self._distances = None               # squared distances within the buffer, filled online
         self.active_regime_id = -1
         self._detector = None                # SlidingWindowScorer (window m)
         self._region = None
@@ -372,14 +436,50 @@ class AdaptiveOWRCPD:
         """D_lambda(Z ; R_regime) via ``pearson_score``."""
         return pearson_score(self, Z, regime['X'], regime['W'], regime['mu_K'], regime['gamma'])
 
-    def _make_regime(self, X):
+    def _buffer_append(self, x):
+        """Add x to the buffer and its squared distances to the earlier buffer points."""
+        i = len(self.buffer)
+        if i == 0:
+            self._distances = np.zeros((self.n, self.n))
+        elif i < self.n:
+            d = squared_distances(np.asarray(self.buffer), x)[:, 0]
+            self._distances[i, :i] = self._distances[:i, i] = d
+        self.buffer.append(x)
+
+    def _make_regime(self, X, distances=None, build=True):
+        """A regime with representative X. gamma, K and mu_K are set at once; G = W is built by
+        Schur updates: all of them now if ``build``, otherwise step by step during the
+        learning region (``_schur_steps``), and 'W' stays None until G is complete."""
         X = np.asarray(X, dtype=float)
-        distances = squared_distances(X, X)
+        n = len(X)
+        if distances is None:
+            distances = np.zeros((n, n))
+            for i in range(1, n):
+                distances[i, :i] = distances[:i, i] = squared_distances(X[:i], X[i])[:, 0]
         gamma = median_gamma(distances, self.bandwidth_factor, FALLBACK_GAMMA)
         K = np.exp(-gamma * distances)
-        return {'X': X, 'W': inverse_gram(K, self.reg_lambda), 'mu_K': np.mean(K, axis=1),
-                'gamma': gamma, 'nu': None, 'phi': None, 'eta': None, 'nu_initial': None,
-                'score_mean': None, 'score_sd': None, 'created': self.t, 'calibrated_at': None}
+        regime = {'X': X, 'W': None, 'mu_K': np.mean(K, axis=1),
+                  'gamma': gamma, 'nu': None, 'phi': None, 'eta': None, 'nu_initial': None,
+                  'score_mean': None, 'score_sd': None, 'created': self.t, 'calibrated_at': None,
+                  'schur_min_delta': np.inf,
+                  '_schur': dict(K=K, G=np.zeros((n, n)), r=0, n_lambda=n * self.reg_lambda)}
+        if build:
+            self._schur_steps(regime, n)
+        return regime
+
+    def _schur_steps(self, regime, count):
+        """Up to `count` Schur updates of a regime's G; set 'W' when G is complete."""
+        st = regime.get('_schur')
+        if st is None:
+            return
+        n = len(st['K'])
+        for _ in range(min(count, n - st['r'])):
+            delta = schur_append(st['G'], st['r'], st['K'], st['n_lambda'])
+            regime['schur_min_delta'] = min(regime['schur_min_delta'], delta)
+            st['r'] += 1
+        if st['r'] == n:
+            regime['W'] = st['G']
+            del regime['_schur']             # K is no longer needed
 
     # -- thresholds --------------------------------------------------------------
     def eta_at(self, regime_id, t):
@@ -425,7 +525,7 @@ class AdaptiveOWRCPD:
             self._say(f'  -> recall regime {x}')
         else:
             x, is_new = len(self.regimes), True
-            self.regimes.append(self._make_regime(B))
+            self.regimes.append(self._make_regime(B, self._distances, build=False))
             self._say(f'  -> new regime {x}')
         self.recognition_log.append(dict(
             time=self.t, regime=int(x), is_new=is_new, alarm_time=self.global_changepoints[-1],
@@ -454,7 +554,8 @@ class AdaptiveOWRCPD:
             refs.append(self.regimes[k])
             keys.append(('cross', k))
         scorer = OnlineSubsetScorer(self._kernel, refs, self.reg_lambda,
-                                    self.draw_subsets(x, visit, self.L), self.L, self.online_scheme)
+                                    self.draw_subsets(x, visit, self.L), self.L, self.online_scheme,
+                                    deferred=(0,) if is_new else ())
         region = dict(regime=x, is_new=is_new, cross=cross, count=0, visit=visit,
                       parallel=not is_new, online=scorer, keys=keys,
                       log=dict(regime=x, kind=kind, start=self.t + 1, end=None,
@@ -474,9 +575,18 @@ class AdaptiveOWRCPD:
 
     # -- learning region ---------------------------------------------------------
     def _push_region(self, z):
+        """One region point. For a new regime, with h = floor(L/2): arrivals 1..h each make up
+        to ceil(n/h) Schur updates of its G (its own scores wait); arrivals h+1..L each process
+        up to two waiting points against it. Older regimes are scored from arrival 1."""
         region = self._region
         region['online'].push(z)
         region['count'] += 1
+        if region['is_new']:
+            h = max(1, self.L // 2)
+            if region['count'] <= h:
+                self._schur_steps(self.regimes[region['regime']], -(-self.n // h))
+            else:
+                region['online'].advance(0, 2)
         if region['count'] == self.L:
             self._finish_region()
 
@@ -492,6 +602,9 @@ class AdaptiveOWRCPD:
 
     def _finish_region(self):
         region, x = self._region, self._region['regime']
+        if region['is_new']:                 # no-op on the schedule above; kept as a guard
+            self._schur_steps(self.regimes[x], self.n)
+            region['online'].advance(0, region['online'].pending(0))
         scores = region['online'].scores()
         self.calibrate_from_scores(x, dict(zip(region['keys'], scores)), region['cross'],
                                    own=region['is_new'])
@@ -580,24 +693,24 @@ class AdaptiveOWRCPD:
         score, threshold = np.nan, np.nan
 
         if self.state == 'INIT_REGIME':
-            self.buffer.append(x)
+            self._buffer_append(x)
             self.regime_log.append(-1)
             if len(self.buffer) == self.n:
                 B = np.asarray(self.buffer)
-                self.regimes.append(self._make_regime(B))
+                self.regimes.append(self._make_regime(B, self._distances, build=False))
                 self.recognition_log.append(dict(
                     time=self.t, regime=0, is_new=True, alarm_time=None, batch_start=0,
                     batch_end=self.t, gamma=self.regimes[0]['gamma'], scores=[], accepted=[]))
-                self.buffer = []
+                self.buffer, self._distances = [], None
                 self._start_regime(0, True)
 
         elif self.state == 'COLLECT_B':
-            self.buffer.append(x)
+            self._buffer_append(x)
             self.regime_log.append(-1)
             if len(self.buffer) == self.n:
                 self._say(f'\n  [Recognition @ t={self.t}]')
                 self._recognize()
-                self.buffer = []
+                self.buffer, self._distances = [], None
 
         elif self.state == 'LEARN':
             self.regime_log.append(self.active_regime_id)

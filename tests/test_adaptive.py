@@ -16,7 +16,8 @@ import numpy as np
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from model.owcl_adaptive import (  # noqa: E402
-    AdaptiveOWRCPD, OnlineSubsetScorer, alpha_schedule, exp_k, subset_scores)
+    AdaptiveOWRCPD, OnlineSubsetScorer, alpha_schedule, exp_k, schur_append, subset_scores)
+from model.owcl_pearson import median_gamma, squared_distances  # noqa: E402
 
 LAMBDA = 0.1
 ALPHA_EP = 1e-3
@@ -341,6 +342,141 @@ class TestAbortedCrossTest(unittest.TestCase):
         self.assertTrue(model._region is None or model._region['regime'] != 0)
         self.assertIsNotNone(seen_scorer)
         self.assertLess(seen_scorer.t, model.L)     # partial accumulators, now dropped
+
+
+# ---------------------------------------------------------------------------
+# G by Schur updates (quick: small random arrays)
+# ---------------------------------------------------------------------------
+
+def direct_regime(X, factor, reg_lambda=LAMBDA):
+    """The same regime computed directly: full distance matrix and a direct inverse.
+    The direct inverse is used only here, as the reference."""
+    X = np.asarray(X, dtype=float).reshape(len(X), -1)
+    D = squared_distances(X, X)
+    np.fill_diagonal(D, 0.0)
+    gamma = median_gamma(D, factor, 0.1)
+    K = np.exp(-gamma * D)
+    n = len(X)
+    W = np.linalg.solve(K + n * reg_lambda * np.eye(n), np.eye(n))
+    return dict(X=X, W=(W + W.T) / 2, mu_K=K.mean(axis=1), gamma=gamma, K=K)
+
+
+def rel_err(a, b):
+    return float(np.linalg.norm(np.asarray(a) - np.asarray(b)) / np.linalg.norm(b))
+
+
+class TestSchurGram(unittest.TestCase):
+    TOL = 1e-10
+
+    def test_schur_build_equals_direct_inverse(self):
+        rng = np.random.default_rng(0)
+        model = make_model(n=60, m=20, L=60)
+        for d, scale in ((1, 1.0), (3, 0.3), (8, 2.0)):
+            X = rng.normal(scale=scale, size=(60, d))
+            ref = direct_regime(X, model.bandwidth_factor)
+            regime = model._make_regime(X)
+            self.assertNotIn('_schur', regime)
+            self.assertAlmostEqual(regime['gamma'], ref['gamma'], delta=1e-12 * ref['gamma'])
+            self.assertLess(rel_err(regime['mu_K'], ref['mu_K']), self.TOL)
+            self.assertLess(rel_err(regime['W'], ref['W']), self.TOL)
+
+    def test_delta_at_least_n_lambda_at_every_update(self):
+        rng = np.random.default_rng(1)
+        n = 50
+        n_lambda = n * LAMBDA
+        for d in (1, 4):
+            ref = direct_regime(rng.normal(size=(n, d)), 2.0)
+            G = np.zeros((n, n))
+            deltas = [schur_append(G, r, ref['K'], n_lambda) for r in range(n)]
+            self.assertGreaterEqual(min(deltas), n_lambda)
+            self.assertLess(rel_err(G, ref['W']), self.TOL)
+            # Partial G after r updates is the inverse of the leading r x r block.
+            G = np.zeros((n, n))
+            for r in range(20):
+                schur_append(G, r, ref['K'], n_lambda)
+            lead = np.linalg.inv(ref['K'][:20, :20] + n_lambda * np.eye(20))
+            self.assertLess(rel_err(G[:20, :20], lead), self.TOL)
+        model = make_model(n=60, m=20, L=60)
+        regime = model._make_regime(rng.normal(size=(60, 2)))
+        self.assertGreaterEqual(regime['schur_min_delta'], 60 * LAMBDA)
+
+    def test_stream_schedule_and_calibration_equal_direct(self):
+        """First regime of a stream: distances accumulated while B arrives, G complete within
+        the first h = floor(L/2) region arrivals, own scores waiting until arrival h + 1 and then
+        two per arrival, and the subset scores, mean and std equal to the direct computation."""
+        n, m, S = 30, 10, 60
+        for L, scheme in ((41, 'per-point'), (40, 'per-subset'), (41, 'per-subset')):
+            model = make_model(n=n, m=m, L=L, n_subsets=S, online_scheme=scheme, seed=3)
+            captured = {}
+            original = model.calibrate_from_scores
+
+            def capture(x, scores, cross, own=True, _orig=original):
+                captured.update(scores)
+                return _orig(x, scores, cross, own)
+
+            model.calibrate_from_scores = capture
+            X = np.random.default_rng(L).normal(size=(n + L, 2))
+            h = L // 2
+            per_step = -(-n // h)
+            complete_at = -(-n // per_step)                 # region arrival, <= h
+            for t, x in enumerate(X, start=1):
+                model.update(x)
+                c = t - n                                   # region arrival
+                if c >= 0:
+                    self.assertEqual(model.regimes[0]['W'] is None, c < complete_at)
+                if 0 < c <= h:
+                    self.assertEqual(model._region['online'].pending(0), c)
+                if h < c < L:
+                    self.assertEqual(model._region['online'].pending(0), max(0, 2 * h - c))
+            self.assertIsNone(model._region)
+            ref = direct_regime(X[:n], model.bandwidth_factor)
+            regime = model.regimes[0]
+            self.assertLess(rel_err(regime['W'], ref['W']), self.TOL)
+            self.assertGreaterEqual(regime['schur_min_delta'], n * LAMBDA)
+            direct = subset_scores(model._kernel, ref, LAMBDA, X[n:], model.draw_subsets(0, 0, L))
+            online = captured[('own', 0)]
+            self.assertLess(rel_err(online, direct), self.TOL)
+            self.assertAlmostEqual(regime['score_mean'], float(np.mean(direct)),
+                                   delta=self.TOL * abs(np.mean(direct)))
+            self.assertAlmostEqual(regime['score_sd'], float(np.std(direct, ddof=1)),
+                                   delta=self.TOL * np.std(direct, ddof=1))
+
+    def test_deferred_and_live_references_equal_direct(self):
+        """A new regime's G built while its region streams (own scores deferred, then two per
+        arrival) next to an older, complete regime scored from arrival 1."""
+        rng = np.random.default_rng(7)
+        n, m, L, S = 30, 10, 36, 50
+        model = make_model(n=n, m=m, L=L, n_subsets=S)
+        old = model._make_regime(rng.normal(1.0, 1.5, size=(n, 2)))
+        new = model._make_regime(rng.normal(size=(n, 2)), build=False)
+        Z = rng.normal(size=(L, 2))
+        subsets = model.draw_subsets(1, 0, L)
+        for scheme in ('per-point', 'per-subset'):
+            new_run = model._make_regime(new['X'], build=False)
+            scorer = OnlineSubsetScorer(model._kernel, [new_run, old], LAMBDA, subsets, L, scheme,
+                                        deferred=(0,))
+            h = L // 2
+            for c, z in enumerate(Z, start=1):
+                scorer.push(z)
+                self.assertEqual(scorer.refs[1]['done'], c)          # older regime: live
+                if c <= h:
+                    model._schur_steps(new_run, -(-n // h))
+                else:
+                    scorer.advance(0, 2)
+            self.assertEqual(scorer.pending(0), 0)
+            own, cross = scorer.scores()
+            ref_new = direct_regime(new['X'], model.bandwidth_factor)
+            ref_old = direct_regime(old['X'], model.bandwidth_factor)
+            self.assertLess(rel_err(own, subset_scores(model._kernel, ref_new, LAMBDA, Z, subsets)),
+                            self.TOL)
+            self.assertLess(rel_err(cross, subset_scores(model._kernel, ref_old, LAMBDA, Z, subsets)),
+                            self.TOL)
+            with self.assertRaises(RuntimeError):
+                part = OnlineSubsetScorer(model._kernel, [new_run], LAMBDA, subsets, L, scheme,
+                                          deferred=(0,))
+                for z in Z:
+                    part.push(z)
+                part.scores()                                        # points still pending
 
 
 if __name__ == '__main__':

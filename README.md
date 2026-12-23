@@ -19,10 +19,14 @@ learns its own detection and recognition thresholds from its own data.
   after the alarm) and one RBF bandwidth, gamma = `bandwidth_factor` / (2 × median squared
   pairwise distance in R), default `bandwidth_factor = 2`. That kernel is used for everything:
   detection, calibration, recognition and the cap below.
+- **No full inverse.** The distances within R are accumulated while R arrives. The Gram
+  inverse G = (K_R + nλI)⁻¹ is then built by one Schur update per point of R, spread over the
+  first half of the learning region. A recalled regime reuses its stored G.
 - **Calibration from a learning region.** The L observations after R form the regime's
   learning region. The model scores 500 random m-point subsets of it against R and keeps their
   mean and standard deviation. The scores are accumulated point by point while the region
-  streams in, so there is no burst of work at its end.
+  streams in, so there is no burst of work at its end. Scores against R wait while G is being
+  built, then two waiting points are scored per arrival in the second half of the region.
 - **Detection.** Every step, the last m observations are scored against the current regime.
   The threshold is eta(t) = mean + (log(1/alpha_t) − 1) · sd, with a schedule alpha_t that
   sums to at most alpha_ep = 1e-3 over an unbounded episode. A change is confirmed after
@@ -113,7 +117,8 @@ python3 -m unittest tests.test_adaptive -v
 
 The tests check the adaptive model's scores against the Pearson score, the threshold
 formulas, the one-kernel rule, the cap and pair flags, the online subset scorer against the
-batch computation, and the aborted cross test. They also print the null simulation
+batch computation, the Schur-built G and the region schedule against a direct inverse, and the
+aborted cross test. They also print the null simulation
 (change-free episodes; how many raise an alarm), an offline calibration check, and the
 memory used by the online scorer. They take about 2.5 minutes.
 
